@@ -1,8 +1,9 @@
 name: BAT and CNB Scraper Pipeline
 on:
   schedule:
+    # Once a day: the results page only changes about once a day for this job,
+    # so the 18:00 UTC run mostly re-read what the 06:00 one already had.
     - cron: '0 6 * * *'
-    - cron: '0 18 * * *'
   workflow_dispatch:
 jobs:
   scrape-and-analyze:
@@ -135,6 +136,21 @@ jobs:
         SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
       continue-on-error: true
       
+    # The BidPrix finalizer records Bring a Trailer results in the canonical
+    # store on its own. This adds the ones bat.csv is missing, so the index keeps
+    # moving when the scraper above reads nothing. It never changes a row that
+    # is already there. The file as it stood is kept under backups/ first.
+    - name: Add missing BAT results from the canonical store
+      run: |
+        set -e
+        python test_refill.py
+        aws s3 cp s3://my-mii-reports/bat.csv "s3://my-mii-reports/backups/bat-$(date -u +%Y-%m-%d).csv" --no-progress
+        python refill_bat_from_store.py bat.csv
+      env:
+        SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+        SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      continue-on-error: true
+
     - name: Upload BAT results to S3
       if: always()
       run: |
@@ -253,3 +269,26 @@ jobs:
         echo "  - reports/mii_model_summary.csv (Model summaries)"
         echo "  - reports/mii_manufacturer_summary.csv (Manufacturer summaries)"
         echo "=========================================="
+
+    # The website's two big files, compressed: the same rows and columns, about a
+    # quarter of the download. Browsers unpack them on their own. Kept under
+    # site/ because the scripts here read the plain files with `aws s3 cp`,
+    # which does not unpack. The site falls back to the plain ones.
+    - name: Publish compressed copies for the website
+      if: always()
+      run: |
+        set -e
+        for f in bat.csv mii_results_latest.csv; do
+          aws s3 cp "s3://my-mii-reports/$f" "site_$f" --no-progress
+          test "$(wc -l < "site_$f")" -gt 1000
+          gzip -9 -c "site_$f" > "site_$f.gz"
+          aws s3 cp "site_$f.gz" "s3://my-mii-reports/site/$f" --no-progress \
+            --content-type text/csv --content-encoding gzip --cache-control "max-age=3600"
+          echo "✓ $f: $(stat -c %s "site_$f") -> $(stat -c %s "site_$f.gz") bytes"
+        done
+
+    # Last, so everything above has already been uploaded: turns the run red
+    # when Bring a Trailer sales have stopped arriving.
+    - name: Check that new sales are still arriving
+      if: always()
+      run: python check_freshness.py bat.csv --max-age-days 3
