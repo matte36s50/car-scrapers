@@ -23,6 +23,13 @@ GOOGLE_TRENDS_DELAY = 2.0  # seconds between requests
 YOUTUBE_DELAY = 0.5  # seconds between requests
 
 
+# In December 2026 nearly every one of ~3,700 lookups per run failed the same
+# way (pytrends against a newer urllib3; the YouTube quota already spent),
+# which took 40 minutes to learn nothing. A failed lookup already reads as
+# missing, so stopping after a few in a row saves the time and nothing else.
+MAX_ERRORS_IN_A_ROW = 5
+
+
 class SocialMetricsCache:
     """Simple file-based cache for social metrics to avoid redundant API calls"""
 
@@ -182,11 +189,17 @@ class GoogleTrendsCollector:
                 }
 
             # Cache the result
+            self.errors_in_a_row = 0
             self.cache.set("google_trends", query, current_month, result)
             return result
 
         except Exception as e:
             print(f"    Google Trends error for '{query}': {e}")
+            self.errors_in_a_row = getattr(self, "errors_in_a_row", 0) + 1
+            if self.errors_in_a_row >= MAX_ERRORS_IN_A_ROW:
+                print(f"    Google Trends: {self.errors_in_a_row} errors in a row, "
+                      "not asking again this run (remaining models read as missing)")
+                self.pytrends = None
             return self._get_fallback_estimate(make, model)
 
     def _get_fallback_estimate(self, make: str, model: str) -> dict:
@@ -292,7 +305,7 @@ class YouTubeCollector:
 
             if not video_ids:
                 result = self._get_fallback_estimate(make, model)
-                self.cache.set("youtube", query, current_month, result)
+                self.errors_in_a_row = 0; self.cache.set("youtube", query, current_month, result)
                 return result
 
             # Get video statistics (costs 1 unit per video)
@@ -330,11 +343,16 @@ class YouTubeCollector:
                 'source': 'youtube_api'
             }
 
-            self.cache.set("youtube", query, current_month, result)
+            self.errors_in_a_row = 0; self.cache.set("youtube", query, current_month, result)
             return result
 
         except Exception as e:
             print(f"    YouTube API error for '{query}': {e}")
+            self.errors_in_a_row = getattr(self, "errors_in_a_row", 0) + 1
+            if self.errors_in_a_row >= MAX_ERRORS_IN_A_ROW:
+                print(f"    YouTube API: {self.errors_in_a_row} errors in a row, "
+                      "not asking again this run (remaining models read as missing)")
+                self.youtube = None
             return self._get_fallback_estimate(make, model)
 
     def _get_fallback_estimate(self, make: str, model: str) -> dict:

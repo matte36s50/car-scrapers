@@ -1,8 +1,9 @@
 name: BAT and CNB Scraper Pipeline
 on:
   schedule:
+    # Once a day: the results page only changes about once a day for this job,
+    # so the 18:00 UTC run mostly re-read what the 06:00 one already had.
     - cron: '0 6 * * *'
-    - cron: '0 18 * * *'
   workflow_dispatch:
 jobs:
   scrape-and-analyze:
@@ -135,6 +136,21 @@ jobs:
         SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
       continue-on-error: true
       
+    # The BidPrix finalizer records Bring a Trailer results in the canonical
+    # store on its own. This adds the ones bat.csv is missing, so the index keeps
+    # moving when the scraper above reads nothing. It never changes a row that
+    # is already there. The file as it stood is kept under backups/ first.
+    - name: Add missing BAT results from the canonical store
+      run: |
+        set -e
+        python test_refill.py
+        aws s3 cp s3://my-mii-reports/bat.csv "s3://my-mii-reports/backups/bat-$(date -u +%Y-%m-%d).csv" --no-progress
+        python refill_bat_from_store.py bat.csv
+      env:
+        SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+        SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      continue-on-error: true
+
     - name: Upload BAT results to S3
       if: always()
       run: |
