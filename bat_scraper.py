@@ -255,6 +255,21 @@ def describe_unexpected_page(page, response, tile_sel):
         print(f"    page title   : {page.title()!r}")
         print(f"    listing links: {links} (many = the layout changed; none = probably not the results page)")
         print(f"    tiles matching the selector but not visible: {hidden}")
+        # Where the listing links sit now, so the "tile" selector can be updated.
+        where = page.evaluate("""() => {
+            const step = e => e.tagName.toLowerCase() + (e.id ? '#' + e.id : '') +
+                [...e.classList].slice(0, 3).map(c => '.' + c).join('');
+            const found = {};
+            document.querySelectorAll('a[href*="/listing/"]').forEach(a => {
+                const path = [];
+                for (let e = a; e && e !== document.body && path.length < 5; e = e.parentElement) path.unshift(step(e));
+                const k = path.join(' > ');
+                (found[k] = found[k] || { n: 0, text: a.textContent.replace(/\\s+/g, ' ').trim().slice(0, 120) }).n++;
+            });
+            return Object.entries(found).sort((a, b) => b[1].n - a[1].n).slice(0, 6).map(([k, v]) => [v.n, k, v.text]);
+        }""")
+        for n, path, text in where:
+            print(f"    {n} links at {path}\n        e.g. {text!r}")
     except Exception as e:
         print(f"  [RESULTS PAGE] Could not describe the page: {e}")
 

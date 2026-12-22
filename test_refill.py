@@ -36,4 +36,23 @@ with tempfile.TemporaryDirectory() as d:
     assert out["2001-bmw-m3-coupe-0"]["sale_amount"] == "USD $1,000"  # already held: untouched
     assert "2004-x-1" not in out
     once = open(p).read(); R.main([p], store=store); assert open(p).read() == once
+# The store is read in short date windows that cover every day once, and pages
+# are followed to the end even when the server caps them.
+import datetime as dt
+from refill_bat_from_store import fetch
+calls = []
+def fake(params):
+    p = {}
+    for k, v in params:
+        p.setdefault(k, []).append(v)
+    lo, hi = p["ended_at"][0][4:], p["ended_at"][1][3:]
+    calls.append((lo, hi))
+    assert p["status"] == ["eq.ended"], "without it the request reads the whole table"
+    days = [str(dt.date.fromisoformat(lo) + dt.timedelta(d)) for d in range((dt.date.fromisoformat(hi) - dt.date.fromisoformat(lo)).days)]
+    held = [{"id": f"{d}-{n}"} for d in days for n in range(5)]
+    return held[p["offset"][0]:][:4]
+got = [r["id"] for r in fetch("2026-11-10", until=dt.date(2026, 11, 20), get=fake)]
+assert len(got) == len(set(got)) == 50, len(got)
+assert max(hi for _, hi in calls) == "2026-11-20"
+
 print("refill tests passed")
