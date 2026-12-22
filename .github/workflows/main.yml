@@ -253,3 +253,9 @@ jobs:
         echo "  - reports/mii_model_summary.csv (Model summaries)"
         echo "  - reports/mii_manufacturer_summary.csv (Manufacturer summaries)"
         echo "=========================================="
+
+    # Last, so everything above has already been uploaded: turns the run red
+    # when Bring a Trailer sales have stopped arriving.
+    - name: Check that new sales are still arriving
+      if: always()
+      run: python check_freshness.py bat.csv --max-age-days 3

@@ -238,6 +238,27 @@ def parse_tile_date(text):
     return None
 
 
+def describe_unexpected_page(page, response, tile_sel):
+    """Log what came back when the auction tiles never appeared.
+
+    "Page loaded, then a timeout" fits both a changed layout and a security
+    check served in place of the results, and the fixes are different. From
+    25 November 2026 every run hit this and the log could not say which.
+    Reads the page as served and changes nothing.
+    """
+    try:
+        links = page.evaluate("document.querySelectorAll('a[href*=\"/listing/\"]').length")
+        hidden = page.evaluate("s => document.querySelectorAll(s).length", tile_sel)
+        print("  [RESULTS PAGE] No visible auction tiles.")
+        print(f"    HTTP status  : {response.status if response else 'unknown'}")
+        print(f"    landed on    : {page.url}")
+        print(f"    page title   : {page.title()!r}")
+        print(f"    listing links: {links} (many = the layout changed; none = probably not the results page)")
+        print(f"    tiles matching the selector but not visible: {hidden}")
+    except Exception as e:
+        print(f"  [RESULTS PAGE] Could not describe the page: {e}")
+
+
 def collect_auction_urls(page, results_url=RESULTS_URL, max_auctions=MAX_AUCTIONS,
                          start_date=None, end_date=None):
     """Collect auction URLs from results page, with optional date-based early stopping.
@@ -255,10 +276,14 @@ def collect_auction_urls(page, results_url=RESULTS_URL, max_auctions=MAX_AUCTION
     collect_start_dt = datetime.datetime.strptime(start_date, "%Y-%m-%d").date() if start_date else None
 
     print(f"\n[4/8] Navigating to results page: {results_url}")
-    page.goto(results_url, timeout=60_000)
-    print("Page loaded successfully")
+    response = page.goto(results_url, timeout=60_000)
+    print(f"Page loaded (HTTP {response.status if response else 'unknown'})")
 
-    page.wait_for_selector(tile_sel)
+    try:
+        page.wait_for_selector(tile_sel)
+    except PlaywrightTimeoutError:
+        describe_unexpected_page(page, response, tile_sel)
+        raise
     print("Auction tiles found")
 
     pairs = []   # (url, tile_date | None)
@@ -528,6 +553,7 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
     new_data = []
     years_extracted = []
     models_from_url = 0
+    collection_error = None
     
     print("\n[3/8] Initializing Playwright browser...")
     with sync_playwright() as pw:
@@ -649,6 +675,7 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
                     new_data.append({"auction_url": url, "error": str(e)[:100]})
 
         except Exception as e:
+            collection_error = e
             print(f"Error during URL collection: {e}")
             print("Proceeding with any data collected...")
         
@@ -659,6 +686,9 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
 
     if not new_data:
         print("\nNo new data collected.")
+        if collection_error is not None:
+            # "Nothing new" and "could not look" are different results.
+            raise SystemExit("BaT scrape FAILED: the results page could not be read.")
         return
 
     print(f"\n[8/8] Processing and saving data...")
