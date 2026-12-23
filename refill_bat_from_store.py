@@ -26,6 +26,8 @@ import json
 import os
 import statistics
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo
@@ -39,24 +41,53 @@ MODEL_SHARE = 0.7
 MAKE_SHARE = 0.85
 
 
-def fetch(since, page_size=1000):
+def fetch(since, until=None, days=3, page_size=1000, get=None):
+    """Finished Bring a Trailer results from the store, a few days at a time.
+
+    The database cancels any request that runs longer than 8 seconds. Reading by
+    end date, for ended listings only, uses the index on ended_at and takes well
+    under a second; without the status filter every request reads the whole table
+    (16 seconds on 22 December 2026, when the first refill failed on it).
+    """
+    get = get or get_json
+    cols = "url,raw_title,year,ended_at,outcome,price,current_bid,currency,bid_count,views,watchers,comments,raw:raw_payload->raw"
+    start = dt.date.fromisoformat(since)
+    until = until or dt.datetime.now(dt.timezone.utc).date() + dt.timedelta(days=1)
+    rows = []
+    while start < until:
+        end, offset = min(start + dt.timedelta(days=days), until), 0
+        while True:
+            page = get([("select", cols), ("source_id", "eq.bat"), ("status", "eq.ended"),
+                        ("ended_at", f"gte.{start}"), ("ended_at", f"lt.{end}"),
+                        ("order", "ended_at.asc,id.asc"), ("limit", page_size), ("offset", offset)])
+            if not page:  # the server may cap a page, so a short one is not the last
+                break
+            rows += page
+            offset += len(page)
+        start = end
+    return rows
+
+
+def get_json(params, tries=4):
     url = os.environ["SUPABASE_URL"].rstrip("/")
     key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
-    cols = "url,raw_title,year,ended_at,outcome,price,current_bid,currency,bid_count,views,watchers,comments,raw:raw_payload->raw"
-    rows, offset = [], 0
-    while True:
-        q = urllib.parse.urlencode({
-            "select": cols, "source_id": "eq.bat", "ended_at": f"gte.{since}",
-            "order": "id.asc", "limit": page_size, "offset": offset})
-        req = urllib.request.Request(f"{url}/rest/v1/auction_listings_all?{q}")
-        req.add_header("apikey", key)
-        req.add_header("Authorization", f"Bearer {key}")
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            page = json.loads(resp.read().decode())
-        if not page:  # the server may cap a page, so a short one is not the last
-            return rows
-        rows += page
-        offset += len(page)
+    req = urllib.request.Request(f"{url}/rest/v1/auction_listings_all?{urllib.parse.urlencode(params)}")
+    req.add_header("apikey", key)
+    req.add_header("Authorization", f"Bearer {key}")
+    for attempt in range(1, tries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors="replace")[:300]
+            print(f"  store answered HTTP {e.code} (try {attempt} of {tries}): {detail}")
+            if e.code < 500 or attempt == tries:
+                raise
+        except (urllib.error.URLError, TimeoutError) as e:
+            print(f"  could not reach the store (try {attempt} of {tries}): {e}")
+            if attempt == tries:
+                raise
+        time.sleep(5 * attempt)
 
 
 def amount_text(row):
