@@ -189,7 +189,10 @@ MAX_AUCTIONS = 500
 
 SELECTORS = {
     # results page
-    "tile": "#auctions-completed-container > div.listings-container.auctions-grid > a",
+    # Each finished auction is now a div.listing-card in the grid (seen in the
+    # run logs from 24 November 2026); before, each was an <a> directly in it.
+    "tile": "#auctions-completed-container > div.listings-container.auctions-grid > div.listing-card",
+    "tile_link": "a.listing-card-link, a[href*='/listing/']",
     "load_more": "button.auctions-footer-button",
     # auction page
     "sale_span": "span.info-value.noborder-tiny",
@@ -325,14 +328,17 @@ def collect_auction_urls(page, results_url=RESULTS_URL, max_auctions=MAX_AUCTION
         # text is capped at 300 chars — enough to contain the sale date.
         batch_limit = min(current, max_auctions)
         new_items = page.evaluate(
-            """([sel, start, end]) =>
+            """([sel, linkSel, start, end]) =>
                 Array.from(document.querySelectorAll(sel))
                      .slice(start, end)
-                     .map(el => [
-                         el.getAttribute('href') || '',
-                         el.textContent.replace(/\\s+/g, ' ').trim().slice(0, 300)
-                     ])""",
-            [tile_sel, loaded, batch_limit]
+                     .map(el => {
+                         const a = el.matches('a') ? el : el.querySelector(linkSel);
+                         return [
+                             (a && a.getAttribute('href')) || '',
+                             el.textContent.replace(/\\s+/g, ' ').trim().slice(0, 300)
+                         ];
+                     })""",
+            [tile_sel, SELECTORS["tile_link"], loaded, batch_limit]
         )
         stop_early = False
         for item in new_items:
@@ -553,6 +559,15 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
         print(f"[RESCRAPE MODE] {len(rescrape_urls)} URL(s) supplied — these will be "
               f"re-scraped even if already in bat.csv, and re-pushed to the canonical store")
 
+    # Test mode: a GitHub run on any branch but main reads BaT and prints what it
+    # found, but saves nothing, so bat.csv, S3 and the store are left as they are.
+    test_mode = (os.environ.get("GITHUB_ACTIONS") == "true"
+                 and os.environ.get("GITHUB_REF_NAME", "main") != "main")
+    if test_mode:
+        max_auctions = min(max_auctions, 60)
+        print(f"[TEST MODE] branch {os.environ.get('GITHUB_REF_NAME')}: read only, "
+              f"at most {max_auctions} tiles and 5 auction pages, nothing saved")
+
     is_backfill = bool(start_date or end_date)
     start_dt = datetime.datetime.strptime(start_date, "%Y-%m-%d").date() if start_date else None
     end_dt   = datetime.datetime.strptime(end_date,   "%Y-%m-%d").date() if end_date   else None
@@ -612,6 +627,9 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
                 print(f"Total URLs collected: {len(pairs)}")
                 print(f"Already scraped: {len(pairs) - len(urls_to_scrape)}")
                 print(f"New URLs to scrape: {len(urls_to_scrape)}")
+                if test_mode:
+                    urls_to_scrape = urls_to_scrape[:5]
+                    print(f"[TEST MODE] parsing only the first {len(urls_to_scrape)}")
 
             print(f"\n[7/8] Scraping individual auction pages...")
             consecutive_too_old = 0
@@ -704,6 +722,15 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
         if collection_error is not None:
             # "Nothing new" and "could not look" are different results.
             raise SystemExit("BaT scrape FAILED: the results page could not be read.")
+        return
+
+    if test_mode:
+        print("\n[TEST MODE] Parsed rows (not saved):")
+        for row in new_data:
+            print("  " + json.dumps({k: row.get(k) for k in (
+                "auction_url", "year", "make", "model", "sale_type", "sale_amount",
+                "sale_date", "bids", "views", "watchers", "comments", "error")}, default=str))
+        print("[TEST MODE] Done; bat.csv, S3 and the store were not changed by this script.")
         return
 
     print(f"\n[8/8] Processing and saving data...")
