@@ -32,6 +32,22 @@ def upload_to_s3(file_name, bucket, object_name=None):
         print(f"Upload failed: {e}")
         return False
 
+def listing_key(url):
+    """The listing's own name, so http/https or a trailing slash can't split it."""
+    m = re.search(r'/listing/([^/?#]+)', str(url))
+    return m.group(1).lower() if m else str(url)
+
+def refilled_without_bids(df):
+    """Addresses of rows the store refill added with no bid count.
+
+    refill_bat_from_store.py fills in results this scraper missed, but the store
+    has no bid counts. Those listings are still worth reading here.
+    """
+    if not {'auction_url', 'refilled_from', 'bids'} <= set(df.columns):
+        return set()
+    rows = df[(df['refilled_from'] == 'store') & df['bids'].isna()]
+    return set(rows['auction_url'].dropna().values)
+
 def download_existing_bat_csv():
     """Download existing bat.csv from S3 to append to it"""
     print("\n[2/8] Downloading existing data from S3...")
@@ -46,6 +62,7 @@ def download_existing_bat_csv():
         
         # Get existing URLs to avoid duplicates
         existing_urls = set(existing_df['auction_url'].dropna().values) if 'auction_url' in existing_df.columns else set()
+        existing_urls -= refilled_without_bids(existing_df)
         
         return existing_df, existing_urls
     except s3.exceptions.NoSuchKey:
@@ -186,10 +203,15 @@ def is_generic_model(model_str):
 BASE_URL = "https://bringatrailer.com"
 RESULTS_URL = f"{BASE_URL}/auctions/results/"
 MAX_AUCTIONS = 500
+MAX_FAILED_IN_A_ROW = 10
+PAGE_WAIT = 20_000  # how long a listing page gets to show its result
 
 SELECTORS = {
     # results page
-    "tile": "#auctions-completed-container > div.listings-container.auctions-grid > a",
+    # Each result is a card with the link inside it (since late November 2026).
+    # Before that the link itself was the tile; both are read.
+    "tile": "#auctions-completed-container .listings-container.auctions-grid > .listing-card, "
+            "#auctions-completed-container > div.listings-container.auctions-grid > a",
     "load_more": "button.auctions-footer-button",
     # auction page
     "sale_span": "span.info-value.noborder-tiny",
@@ -274,6 +296,16 @@ def describe_unexpected_page(page, response, tile_sel):
         print(f"  [RESULTS PAGE] Could not describe the page: {e}")
 
 
+def describe_buttons(page):
+    """Log the buttons under the results, so a changed "load more" can be found."""
+    try:
+        for tag, cls, text in page.evaluate("""() => [...document.querySelectorAll('#auctions-completed-container button')].slice(0, 12)
+                .map(b => [b.tagName.toLowerCase(), b.className, b.textContent.replace(/\\s+/g, ' ').trim().slice(0, 60)])"""):
+            print(f"    button: {tag}.{cls!r} {text!r}")
+    except Exception as e:
+        print(f"    Could not list the buttons: {e}")
+
+
 def collect_auction_urls(page, results_url=RESULTS_URL, max_auctions=MAX_AUCTIONS,
                          start_date=None, end_date=None):
     """Collect auction URLs from results page, with optional date-based early stopping.
@@ -322,16 +354,19 @@ def collect_auction_urls(page, results_url=RESULTS_URL, max_auctions=MAX_AUCTION
             consecutive_failures = 0
 
         # Batch-extract hrefs + tile text in JS for date-based early stopping.
-        # text is capped at 300 chars — enough to contain the sale date.
+        # text is capped at 600 chars — enough to contain the sale date.
         batch_limit = min(current, max_auctions)
         new_items = page.evaluate(
             """([sel, start, end]) =>
                 Array.from(document.querySelectorAll(sel))
                      .slice(start, end)
-                     .map(el => [
-                         el.getAttribute('href') || '',
-                         el.textContent.replace(/\\s+/g, ' ').trim().slice(0, 300)
-                     ])""",
+                     .map(el => {
+                         const a = el.matches('a') ? el : el.querySelector('a[href*="/listing/"]');
+                         return [
+                             (a && a.getAttribute('href')) || '',
+                             el.textContent.replace(/\\s+/g, ' ').trim().slice(0, 600)
+                         ];
+                     })""",
             [tile_sel, loaded, batch_limit]
         )
         stop_early = False
@@ -360,6 +395,21 @@ def collect_auction_urls(page, results_url=RESULTS_URL, max_auctions=MAX_AUCTION
         if loaded >= max_auctions:
             break
 
+        # The button's class may have changed with the layout: fall back to a
+        # visible button under the results that says it shows or loads more.
+        btn_sel = page.evaluate(
+            """sel => {
+                if (document.querySelector(sel)) return sel;
+                const box = document.querySelector('#auctions-completed-container');
+                const b = box && [...box.querySelectorAll('button, a')].find(e =>
+                    /\\b(show|load)( \\d+)? more\\b/i.test(e.textContent) && e.getBoundingClientRect().height > 0);
+                if (!b) return sel;
+                b.setAttribute('data-mii-load-more', '');
+                return '[data-mii-load-more]';
+            }""",
+            SELECTORS["load_more"]
+        )
+
         # Check button existence + visibility entirely in JS
         btn_state = page.evaluate(
             """sel => {
@@ -372,6 +422,7 @@ def collect_auction_urls(page, results_url=RESULTS_URL, max_auctions=MAX_AUCTION
         )
         if btn_state == 'missing':
             print("Load more button not found - reached end of listings")
+            describe_buttons(page)
             break
         if btn_state == 'hidden':
             print("Load more button not visible - reached end of listings")
@@ -425,7 +476,7 @@ def parse_auction(browser, url):
         page.set_default_timeout(30000)  # 30 second timeout
         
         page.goto(url, timeout=45_000, wait_until="domcontentloaded")
-        page.wait_for_selector(SELECTORS["sale_span"], timeout=20_000)
+        page.wait_for_selector(SELECTORS["sale_span"], timeout=PAGE_WAIT)
         
     except PlaywrightTimeoutError:
         print(f"    Timeout loading page")
@@ -565,6 +616,7 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
     # Download existing data from S3
     existing_df, existing_urls = download_existing_bat_csv()
     
+    refilled = {listing_key(u) for u in refilled_without_bids(existing_df)}
     new_data = []
     years_extracted = []
     models_from_url = 0
@@ -608,13 +660,15 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
                     sample = [(u, str(d)) for u, d in pairs[:3]]
                     print(f"Sample (url, tile_date) (first 3): {sample}")
                 # Filter out URLs we've already scraped
-                urls_to_scrape = [(url, td) for url, td in pairs if url not in existing_urls]
+                have = {listing_key(u) for u in existing_urls}
+                urls_to_scrape = [(url, td) for url, td in pairs if listing_key(url) not in have]
                 print(f"Total URLs collected: {len(pairs)}")
                 print(f"Already scraped: {len(pairs) - len(urls_to_scrape)}")
                 print(f"New URLs to scrape: {len(urls_to_scrape)}")
 
             print(f"\n[7/8] Scraping individual auction pages...")
             consecutive_too_old = 0
+            consecutive_failed = 0
             for i, (url, tile_dt) in enumerate(urls_to_scrape, 1):
                 try:
                     print(f"\n[{i}/{len(urls_to_scrape)}] Processing: {url}"
@@ -640,6 +694,24 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
 
                     # Pass browser instead of page - function creates its own page
                     data = parse_auction(browser, url)
+
+                    # A listing that could not be read is not kept: a row with
+                    # nothing in it would stop the store refill from filling it
+                    # in, and would replace a refilled row. The next run tries
+                    # again. Ten in a row means the pages changed or the site is
+                    # turning us away, so stop asking.
+                    if data.get("error"):
+                        consecutive_failed += 1
+                        if consecutive_failed >= MAX_FAILED_IN_A_ROW:
+                            print(f"  Stopping: {consecutive_failed} listings in a row could not be read")
+                            collection_error = collection_error or RuntimeError("listing pages could not be read")
+                            break
+                        continue
+                    consecutive_failed = 0
+                    # A refilled row is only replaced by a fuller reading.
+                    if listing_key(url) in refilled and not (data.get("bids") and data.get("sale_amount")):
+                        print("  No bid count on the page; keeping the refilled row")
+                        continue
 
                     # Backfill date-range enforcement
                     if is_backfill and data.get('sale_date'):
@@ -687,7 +759,6 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
 
                 except Exception as e:
                     print(f"  Unexpected error: {str(e)[:80]}")
-                    new_data.append({"auction_url": url, "error": str(e)[:100]})
 
         except Exception as e:
             collection_error = e
@@ -703,7 +774,7 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
         print("\nNo new data collected.")
         if collection_error is not None:
             # "Nothing new" and "could not look" are different results.
-            raise SystemExit("BaT scrape FAILED: the results page could not be read.")
+            raise SystemExit(f"BaT scrape FAILED: {str(collection_error)[:120]}")
         return
 
     print(f"\n[8/8] Processing and saving data...")
@@ -713,6 +784,10 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
     
     # Combine with existing data
     if not existing_df.empty:
+        read = set(new_df['auction_url'].map(listing_key)) & refilled
+        if read:
+            print(f"Replacing {len(read)} refilled rows with full readings")
+            existing_df = existing_df[~existing_df['auction_url'].map(listing_key).isin(read)]
         combined_df = pd.concat([existing_df, new_df], ignore_index=True)
         # Remove duplicates based on auction_url
         combined_df = combined_df.drop_duplicates(subset=['auction_url'], keep='last')
