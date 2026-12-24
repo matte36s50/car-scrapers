@@ -189,7 +189,10 @@ MAX_AUCTIONS = 500
 
 SELECTORS = {
     # results page
-    "tile": "#auctions-completed-container > div.listings-container.auctions-grid > a",
+    # Each finished auction is now a div.listing-card in the grid (seen in the
+    # run logs from 24 November 2026); before, each was an <a> directly in it.
+    "tile": "#auctions-completed-container > div.listings-container.auctions-grid > div.listing-card",
+    "tile_link": "a.listing-card-link, a[href*='/listing/']",
     "load_more": "button.auctions-footer-button",
     # auction page
     "sale_span": "span.info-value.noborder-tiny",
@@ -325,14 +328,17 @@ def collect_auction_urls(page, results_url=RESULTS_URL, max_auctions=MAX_AUCTION
         # text is capped at 300 chars — enough to contain the sale date.
         batch_limit = min(current, max_auctions)
         new_items = page.evaluate(
-            """([sel, start, end]) =>
+            """([sel, linkSel, start, end]) =>
                 Array.from(document.querySelectorAll(sel))
                      .slice(start, end)
-                     .map(el => [
-                         el.getAttribute('href') || '',
-                         el.textContent.replace(/\\s+/g, ' ').trim().slice(0, 300)
-                     ])""",
-            [tile_sel, loaded, batch_limit]
+                     .map(el => {
+                         const a = el.matches('a') ? el : el.querySelector(linkSel);
+                         return [
+                             (a && a.getAttribute('href')) || '',
+                             el.textContent.replace(/\\s+/g, ' ').trim().slice(0, 300)
+                         ];
+                     })""",
+            [tile_sel, SELECTORS["tile_link"], loaded, batch_limit]
         )
         stop_early = False
         for item in new_items:
