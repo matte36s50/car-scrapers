@@ -548,8 +548,10 @@ def clean_and_process_data(df):
     df['age'] = current_year - df['year']
     df['decade'] = (df['year'] // 10) * 10
     
-    # Required columns
-    required = ['manufacturer', 'model', 'year', 'quarter', 'price', 'views', 'bids']
+    # Required columns. Bids are not among them: results refilled from the
+    # store have none, and the score leaves out an input a row has no value for.
+    # Requiring them dropped nearly every sale after 23 November 2026.
+    required = ['manufacturer', 'model', 'year', 'quarter', 'price', 'views']
     df = df.dropna(subset=required)
     
     print(f"\n✅ Clean dataset ready:")
@@ -805,8 +807,9 @@ def generate_insights(mii_results):
         model_name = row['model'][:28]
         year = int(row['year']) if pd.notna(row['year']) else 'N/A'
         price_str = f"${row['price']:,.0f}" if pd.notna(row['price']) else 'N/A'
+        bids_str = str(int(row['bids'])) if pd.notna(row['bids']) else '-'
         print(f"{rank:<6}{model_name:<30}{row['mii_score']:<9.1f}{price_str:<12}"
-              f"{int(row['bids']):<8}{int(row['views']):<10,}{year:<6}")
+              f"{bids_str:<8}{int(row['views']):<10,}{year:<6}")
     
     # Top manufacturers
     print(f"\n\n🏭 TOP MANUFACTURERS BY AVERAGE MII ({latest_quarter})")
