@@ -559,6 +559,15 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
         print(f"[RESCRAPE MODE] {len(rescrape_urls)} URL(s) supplied — these will be "
               f"re-scraped even if already in bat.csv, and re-pushed to the canonical store")
 
+    # Test mode: a GitHub run on any branch but main reads BaT and prints what it
+    # found, but saves nothing, so bat.csv, S3 and the store are left as they are.
+    test_mode = (os.environ.get("GITHUB_ACTIONS") == "true"
+                 and os.environ.get("GITHUB_REF_NAME", "main") != "main")
+    if test_mode:
+        max_auctions = min(max_auctions, 60)
+        print(f"[TEST MODE] branch {os.environ.get('GITHUB_REF_NAME')}: read only, "
+              f"at most {max_auctions} tiles and 5 auction pages, nothing saved")
+
     is_backfill = bool(start_date or end_date)
     start_dt = datetime.datetime.strptime(start_date, "%Y-%m-%d").date() if start_date else None
     end_dt   = datetime.datetime.strptime(end_date,   "%Y-%m-%d").date() if end_date   else None
@@ -618,6 +627,9 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
                 print(f"Total URLs collected: {len(pairs)}")
                 print(f"Already scraped: {len(pairs) - len(urls_to_scrape)}")
                 print(f"New URLs to scrape: {len(urls_to_scrape)}")
+                if test_mode:
+                    urls_to_scrape = urls_to_scrape[:5]
+                    print(f"[TEST MODE] parsing only the first {len(urls_to_scrape)}")
 
             print(f"\n[7/8] Scraping individual auction pages...")
             consecutive_too_old = 0
@@ -710,6 +722,15 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
         if collection_error is not None:
             # "Nothing new" and "could not look" are different results.
             raise SystemExit("BaT scrape FAILED: the results page could not be read.")
+        return
+
+    if test_mode:
+        print("\n[TEST MODE] Parsed rows (not saved):")
+        for row in new_data:
+            print("  " + json.dumps({k: row.get(k) for k in (
+                "auction_url", "year", "make", "model", "sale_type", "sale_amount",
+                "sale_date", "bids", "views", "watchers", "comments", "error")}, default=str))
+        print("[TEST MODE] Done; bat.csv, S3 and the store were not changed by this script.")
         return
 
     print(f"\n[8/8] Processing and saving data...")
