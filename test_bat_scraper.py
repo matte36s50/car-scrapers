@@ -141,6 +141,19 @@ def test_run():
     assert by["1990-car-1"]["bids"] == 31 and by["1990-car-1"]["sale_amount"] == "USD $10,000"   # refilled row filled out
     assert by["1990-car-2"]["refilled_from"] == "store"                           # no bids on its page: refilled row kept
     assert by["1990-car-7"]["refilled_from"] == "store" and by["1990-car-7"]["sale_amount"] == "USD $9,000"  # unreadable: kept
+    DEAD.add("old-dead")
+    NO_BIDS.add("old-blank")
+    old = lambda slug, **kw: row(0, **{"auction_url": f"https://bringatrailer.com/listing/{slug}/", "refilled_from": "store", "views": "5,000 views",
+                                       "sale_date": "11/30/2026", "sale_type": "sold", "make": "Ford", "model": "Ford Mustang", **kw})
+    queue = [old("old-ford"), old("old-unsold", sale_type="high bid"), old("old-bmw", make="BMW", model="BMW X5"), old("old-m3", make="BMW", model="BMW E30 M3"),
+             old("old-dead"), old("old-blank"), old("old-given-up", bids_tries=3)]
+    assert [B.listing_key(u) for u in B.catch_up_queue(pd.DataFrame(queue), 9)] == ["old-m3", "old-bmw", "old-ford", "old-dead", "old-blank", "old-unsold"]
+    out = run(queue, html)
+    by = {B.listing_key(u): r for u, r in zip(out["auction_url"], out.to_dict("records"))}
+    assert len(out) == len(by) == 89 + 7, len(out)                                # 1990-car-7 can't be read and has no row to keep
+    assert by["old-m3"]["bids"] == 31 and by["old-m3"]["views"] == "5,000 views"  # bid count gained, views as recorded
+    assert by["old-blank"]["bids_tries"] == 1 and by["old-dead"]["bids_tries"] == 1
+    assert by["old-given-up"]["bids_tries"] == 3 and pd.isna(by["old-given-up"]["bids"])
     DEAD.update(f"1990-car-{i}" for i in range(90))
     out = run([row(999, bids=5)], html)
     assert isinstance(out, str) and "could not be read" in out, out               # every page fails: stops, says so
