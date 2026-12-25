@@ -4,6 +4,7 @@ import json
 import csv
 import pandas as pd
 import datetime
+import time
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 import boto3
 from botocore.exceptions import NoCredentialsError
@@ -47,6 +48,30 @@ def refilled_without_bids(df):
         return set()
     rows = df[(df['refilled_from'] == 'store') & df['bids'].isna()]
     return set(rows['auction_url'].dropna().values)
+
+def catch_up_queue(df, limit):
+    """Older refilled listings still to be read for a bid count, most wanted first:
+    cars in the BMW CI and MBCI indexes, then other BMW and Mercedes-Benz, then
+    sold before unsold, newest first. Three tries each, so a listing with no bid
+    count to find drops out of the queue."""
+    wanted = {listing_key(u) for u in refilled_without_bids(df)}
+    if not wanted:
+        return []
+    rows = df[df['auction_url'].map(listing_key).isin(wanted)].copy()
+    tries = pd.to_numeric(rows[TRIES], errors='coerce').fillna(0) if TRIES in rows else pd.Series(0, index=rows.index)
+    rows = rows.assign(_tries=tries)[tries < MAX_TRIES]
+    text = lambda col: rows[col].fillna('').astype(str) if col in rows else pd.Series('', index=rows.index)
+    makes, models = text('make'), text('model')
+    index = {k: {m.lower() for m in v} for k, v in INDEX_MODELS.items()}
+    # The make is sometimes repeated in the model: "BMW E30 M3".
+    bare = lambda make, model: model[len(make):].strip().lower() if model.lower().startswith(make.lower()) else model.lower()
+    rows['_index'] = [bare(k, m) not in index.get(k, ()) for k, m in zip(makes, models)]
+    rows['_make'] = ~makes.isin(INDEX_MODELS)
+    rows['_unsold'] = text('sale_type') != 'sold'
+    rows['_date'] = pd.to_datetime(text('sale_date'), format='%m/%d/%Y', errors='coerce')
+    rows = rows.sort_values(['_tries', '_index', '_make', '_unsold', '_date'], ascending=[True, True, True, True, False])
+    print(f"Catch-up: {len(rows)} older listings still need a bid count")
+    return rows['auction_url'].tolist()[:limit]
 
 def download_existing_bat_csv():
     """Download existing bat.csv from S3 to append to it"""
@@ -204,6 +229,28 @@ BASE_URL = "https://bringatrailer.com"
 RESULTS_URL = f"{BASE_URL}/auctions/results/"
 MAX_AUCTIONS = 500
 MAX_FAILED_IN_A_ROW = 10
+
+# Bid counts for the sales refill_bat_from_store.py added while the scraper was
+# broken (24 November to 21 December 2026). Each run reads some of them after the
+# newest results, until none are left.
+CATCH_UP_PER_RUN = 500
+CATCH_UP_UNTIL_MIN = 120   # start no more of them this long into a run
+MAX_TRIES = 3
+TRIES = "bids_tries"
+# Models in the BMW CI, MBCI and MBCI Emerging, by Bring a Trailer's names
+# (market-interest-score-app: hagi-indexes.js and data/models.csv).
+INDEX_MODELS = {
+    "BMW": {
+        "2002 Turbo", "2002ti", "2002tii", "503", "507", "E21 3-Series", "E24 6-Series",
+        "E24 M6 & M635CSi", "E28 M5", "E30 M3", "E31 8-Series", "E46 M3", "E9 Coupe", "M1", "Z1",
+        "Z3 M Coupe", "Z3 M Roadster", "Z4 M Coupe", "Z8",
+    },
+    "Mercedes-Benz": {
+        "190SL", "300CE CABRIOLET", "300SL Gullwing & Roadster", "320 CABRIOLET A", "450SEL 6.9",
+        "500E & E500", "600", "A124 300CE Cabriolet", "W111 Coupe & Cabriolet", "W113 SL",
+        "W124 500E & E500", "W186 & W189 Adenauer", "W186, W188, & W189 Adenauer", "W187 220",
+    },
+}
 PAGE_WAIT = 20_000  # how long a listing page gets to show its result
 
 SELECTORS = {
@@ -617,6 +664,7 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
     existing_df, existing_urls = download_existing_bat_csv()
     
     refilled = {listing_key(u) for u in refilled_without_bids(existing_df)}
+    started, catch_up, tried = time.monotonic(), set(), []
     new_data = []
     years_extracted = []
     models_from_url = 0
@@ -666,11 +714,24 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
                 print(f"Already scraped: {len(pairs) - len(urls_to_scrape)}")
                 print(f"New URLs to scrape: {len(urls_to_scrape)}")
 
+                if not is_backfill:
+                    listed = {listing_key(u) for u, _ in urls_to_scrape}
+                    older = [u for u in catch_up_queue(existing_df, CATCH_UP_PER_RUN + len(listed))
+                             if listing_key(u) not in listed][:CATCH_UP_PER_RUN]
+                    catch_up = {listing_key(u) for u in older}
+                    urls_to_scrape += [(u, None) for u in older]
+                    print(f"Older listings to read for bid counts: {len(older)}")
+
             print(f"\n[7/8] Scraping individual auction pages...")
             consecutive_too_old = 0
             consecutive_failed = 0
             for i, (url, tile_dt) in enumerate(urls_to_scrape, 1):
                 try:
+                    if listing_key(url) in catch_up:
+                        if time.monotonic() - started > CATCH_UP_UNTIL_MIN * 60:
+                            print("  Time is up for older listings; the next run carries on")
+                            break
+                        tried.append(listing_key(url))
                     print(f"\n[{i}/{len(urls_to_scrape)}] Processing: {url}"
                           + (f" [tile_date={tile_dt}]" if tile_dt else ""))
 
@@ -704,6 +765,7 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
                         consecutive_failed += 1
                         if consecutive_failed >= MAX_FAILED_IN_A_ROW:
                             print(f"  Stopping: {consecutive_failed} listings in a row could not be read")
+                            tried = tried[:-consecutive_failed]  # not the listings' fault
                             collection_error = collection_error or RuntimeError("listing pages could not be read")
                             break
                         continue
@@ -712,6 +774,15 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
                     if listing_key(url) in refilled and not (data.get("bids") and data.get("sale_amount")):
                         print("  No bid count on the page; keeping the refilled row")
                         continue
+
+                    # Views and comments keep growing after a sale. Every other row
+                    # was read within a day or so, so an old listing keeps the
+                    # counts recorded at the time and gains its bid count.
+                    if listing_key(url) in catch_up:
+                        kept = existing_df[existing_df['auction_url'].map(listing_key) == listing_key(url)].iloc[-1]
+                        for col in ('views', 'watchers', 'comments'):
+                            if pd.notna(kept.get(col)):
+                                data[col] = kept[col]
 
                     # Backfill date-range enforcement
                     if is_backfill and data.get('sale_date'):
@@ -784,6 +855,10 @@ def run_scraper(start_date=None, end_date=None, max_auctions=MAX_AUCTIONS,
     
     # Combine with existing data
     if not existing_df.empty:
+        if tried:
+            now = existing_df['auction_url'].map(listing_key).isin(set(tried))
+            before = pd.to_numeric(existing_df[TRIES], errors='coerce').fillna(0) if TRIES in existing_df else 0
+            existing_df[TRIES] = (before + now.astype(int)).where(lambda n: n > 0)
         read = set(new_df['auction_url'].map(listing_key)) & refilled
         if read:
             print(f"Replacing {len(read)} refilled rows with full readings")
